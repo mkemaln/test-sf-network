@@ -24,6 +24,11 @@ telemetry:
   rtt_cap_s: 0.2
   rtt_ref_default_s: 0.02
   probe_grace_s: 5
+  server_port: 5201
+  server_ready_timeout_s: 10
+  client_start_timeout_s: 4
+  client_connect_retries: 1
+  client_connect_backoff_s: 1
 odl:
   base_url: http://127.0.0.1:8181
   username: admin

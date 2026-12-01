@@ -17,32 +17,151 @@ class Telemetry:
         self.hosts = {host.name: host for host in network.hosts}
         self.previous_stats: dict | None = None
 
+        telemetry_config = training.get("telemetry", {})
+        self.server_port = int(telemetry_config.get("server_port", 5201))
+        self.server_ready_timeout_s = float(telemetry_config.get("server_ready_timeout_s", 10.0))
+        self.client_start_timeout_s = float(telemetry_config.get("client_start_timeout_s", 4.0))
+        self.client_connect_retries = int(telemetry_config.get("client_connect_retries", 1))
+        self.client_connect_backoff_s = float(telemetry_config.get("client_connect_backoff_s", 1.0))
+
+    @staticmethod
+    def _server_log_path(host: str) -> str:
+        return f"/tmp/shn_iperf_server_{host}.log"
+
+    @staticmethod
+    def _server_pid_path(host: str) -> str:
+        return f"/tmp/shn_iperf_server_{host}.pid"
+
+    @staticmethod
+    def _client_log_path(demand_id: str) -> str:
+        return f"/tmp/shn_{demand_id}.log"
+
+    @staticmethod
+    def _client_pid_path(demand_id: str) -> str:
+        return f"/tmp/shn_{demand_id}.pid"
+
+    def _server_is_listening(self, destination: str) -> bool:
+        """True when the iperf3 server is bound on ``server_port`` in the host namespace."""
+
+        host = self.hosts[destination]
+        listening = host.cmd(f"ss -ltn 2>/dev/null | grep -E ':{self.server_port}([^0-9]|$)' || true")
+        if listening.strip():
+            return True
+        # Fallback for hosts without ``ss``: iperf3 prints this only after binding.
+        log = host.cmd(f"cat {self._server_log_path(destination)} 2>/dev/null")
+        return f"Server listening on {self.server_port}" in log
+
+    def _wait_for_server(self, destination: str) -> None:
+        deadline = time.monotonic() + self.server_ready_timeout_s
+        while time.monotonic() < deadline:
+            if self._server_is_listening(destination):
+                return
+            time.sleep(0.25)
+        host = self.hosts[destination]
+        log_tail = host.cmd(f"tail -n 20 {self._server_log_path(destination)} 2>/dev/null").strip()
+        raise RuntimeError(
+            f"iperf3 server on {destination} ({self.server_port}) did not start listening "
+            f"within {self.server_ready_timeout_s:.0f}s; log: {log_tail or '(empty)'}"
+        )
+
     def start_servers(self) -> None:
-        for destination in {demand["dst"] for demand in self.demands}:
+        for destination in sorted({demand["dst"] for demand in self.demands}):
             host = self.hosts[destination]
-            host.cmd("pkill -x iperf3 2>/dev/null; true")
-            host.cmd("iperf3 -s -D")
+            log_path = self._server_log_path(destination)
+            pid_path = self._server_pid_path(destination)
+            if self._server_is_listening(destination):
+                # Reuse an existing listener on the shared port instead of
+                # restarting (this also lets a manually started server survive).
+                # Never use ``pkill -x iperf3`` here: it is unsafe in Mininet
+                # because it can signal iperf3 processes outside this host's
+                # namespace. Kill only the PID we recorded ourselves.
+                continue
+            host.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
+            host.cmd(f"rm -f {log_path}")
+            host.cmd(
+                f"nohup iperf3 -s -p {self.server_port} > {log_path} 2>&1 & echo $! > {pid_path}"
+            )
+            self._wait_for_server(destination)
+
+    def _client_command(self, demand: dict, duration_s: float, interval: float) -> str:
+        source_ip = self.hosts[demand["dst"]].IP()
+        return (
+            f"iperf3 -c {source_ip} -u -b {demand['rate_mbps']}M -p {self.server_port} "
+            f"-t {int(duration_s)} -i {interval}"
+        )
+
+    def _wait_for_client_report(self, demand: dict, source, timeout_s: float) -> tuple[bool, str]:
+        """Wait until the client emits an interval line, or report a connection error."""
+
+        deadline = time.monotonic() + timeout_s
+        output = ""
+        while time.monotonic() < deadline:
+            output = source.cmd(f"tail -n 20 {self._client_log_path(demand['id'])} 2>/dev/null")
+            if Telemetry._parse_iperf_interval(output) is not None:
+                return True, output
+            lowered = output.lower()
+            if "unable to connect" in lowered or "connection refused" in lowered:
+                return False, output
+            if "error -" in lowered:
+                return False, output
+            time.sleep(0.25)
+        return False, output
+
+    def _launch_client(self, demand: dict, duration_s: float, interval: float) -> None:
+        source = self.hosts[demand["src"]]
+        log_path = self._client_log_path(demand["id"])
+        pid_path = self._client_pid_path(demand["id"])
+        command = self._client_command(demand, duration_s, interval)
+        attempts = 1 + max(0, self.client_connect_retries)
+        last_output = ""
+        for attempt in range(attempts):
+            source.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
+            source.cmd(f"rm -f {log_path}")
+            source.cmd(f"{command} > {log_path} 2>&1 & echo $! > {pid_path}")
+            started, last_output = self._wait_for_client_report(demand, source, self.client_start_timeout_s)
+            if started:
+                return
+            if attempt + 1 < attempts:
+                time.sleep(self.client_connect_backoff_s)
+        raise RuntimeError(
+            f"iperf3 client {demand['id']} ({demand['src']}->{demand['dst']}) could not connect "
+            f"after {attempts} attempt(s): {last_output.strip() or '(no output)'}"
+        )
 
     def start_clients(self, duration_s: float) -> None:
         self.stop_clients()
         interval = float(self.training["telemetry"].get("iperf_interval_s", 1.0))
         for demand in self.demands:
-            source = self.hosts[demand["src"]]
-            destination_ip = self.hosts[demand["dst"]].IP()
-            log_path = f"/tmp/shn_{demand['id']}.log"
-            pid_path = f"/tmp/shn_{demand['id']}.pid"
-            command = (
-                f"iperf3 -c {destination_ip} -u -b {demand['rate_mbps']}M "
-                f"-t {int(duration_s)} -i {interval} "
-                f"> {log_path} 2>&1 & echo $! > {pid_path}"
-            )
-            source.cmd(command)
+            self._launch_client(demand, duration_s, interval)
 
     def stop_clients(self) -> None:
         for demand in self.demands:
             source = self.hosts[demand["src"]]
-            pid_path = f"/tmp/shn_{demand['id']}.pid"
-            source.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; true")
+            pid_path = self._client_pid_path(demand["id"])
+            source.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
+
+    def diagnostics(self) -> dict:
+        """Snapshot of server/client health, used when calibration fails."""
+
+        result: dict = {"server_port": self.server_port, "servers": {}, "clients": {}, "processes": ""}
+        for destination in sorted({demand["dst"] for demand in self.demands}):
+            host = self.hosts[destination]
+            result["servers"][destination] = {
+                "listening": self._server_is_listening(destination),
+                "pid": host.cmd(f"cat {self._server_pid_path(destination)} 2>/dev/null").strip(),
+                "log_tail": host.cmd(f"tail -n 20 {self._server_log_path(destination)} 2>/dev/null").strip(),
+            }
+        for demand in self.demands:
+            source = self.hosts[demand["src"]]
+            result["clients"][demand["id"]] = {
+                "src": demand["src"],
+                "dst": demand["dst"],
+                "pid": source.cmd(f"cat {self._client_pid_path(demand['id'])} 2>/dev/null").strip(),
+                "log_tail": source.cmd(f"tail -n 20 {self._client_log_path(demand['id'])} 2>/dev/null").strip(),
+            }
+        probe_host = self.hosts[self.demands[0]["src"]]
+        result["processes"] = probe_host.cmd("pgrep -af iperf3 2>/dev/null | head -20").strip()
+        return result
 
     def set_baseline_stats(self, stats: dict) -> None:
         self.previous_stats = stats
