@@ -55,6 +55,7 @@ class FakeRuntime:
         self.datapath_ready = True
         self.force_invalid = False
         self.builds = 0
+        self.stops = 0
         self.reset_calls = 0
         self.ports = {}
         for switch in topology["switches"]:
@@ -66,7 +67,7 @@ class FakeRuntime:
         self.builds += 1
 
     def stop(self) -> None:
-        pass
+        self.stops += 1
 
     def wait_for_topology(self, timeout_s):
         expected = {frozenset((self.dpid_map[l["a"]], self.dpid_map[l["b"]])) for l in self.topology["links"]}

@@ -74,6 +74,7 @@ def test_build_failure_is_logged_with_diagnostics(tmp_path):
     record = [r for r in audit.filter() if r["event"] == "SESSION_START_FAILED"][-1]
     assert "File exists" in record["detail"]
     assert record["diagnostics"]["diagnostics"] == "fake"
+    assert runtime.stops >= 1
 
 
 def test_shutdown_stops_runtime_and_sets_idle(tmp_path):

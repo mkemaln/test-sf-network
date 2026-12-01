@@ -23,6 +23,14 @@ class Telemetry:
         self.client_start_timeout_s = float(telemetry_config.get("client_start_timeout_s", 4.0))
         self.client_connect_retries = int(telemetry_config.get("client_connect_retries", 1))
         self.client_connect_backoff_s = float(telemetry_config.get("client_connect_backoff_s", 1.0))
+        self.force_flush = bool(telemetry_config.get("force_flush", True))
+
+    @property
+    def _flush_flag(self) -> str:
+        # iperf3 block-buffers stdout when redirected to a file; --forceflush
+        # emits each interval line immediately so readiness checks and sampling
+        # see data without waiting for process exit.
+        return " --forceflush" if self.force_flush else ""
 
     @staticmethod
     def _server_log_path(host: str) -> str:
@@ -79,16 +87,27 @@ class Telemetry:
             host.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
             host.cmd(f"rm -f {log_path}")
             host.cmd(
-                f"nohup iperf3 -s -p {self.server_port} > {log_path} 2>&1 & echo $! > {pid_path}"
+                f"nohup iperf3 -s -p {self.server_port}{self._flush_flag} "
+                f"> {log_path} 2>&1 & echo $! > {pid_path}"
             )
             self._wait_for_server(destination)
 
     def _client_command(self, demand: dict, duration_s: float, interval: float) -> str:
-        source_ip = self.hosts[demand["dst"]].IP()
+        destination_ip = self.hosts[demand["dst"]].IP()
         return (
-            f"iperf3 -c {source_ip} -u -b {demand['rate_mbps']}M -p {self.server_port} "
-            f"-t {int(duration_s)} -i {interval}"
+            f"iperf3 -c {destination_ip} -u -b {demand['rate_mbps']}M -p {self.server_port}"
+            f"{self._flush_flag} -t {int(duration_s)} -i {interval}"
         )
+
+    def _client_connected(self, demand: dict, source) -> bool:
+        """True when the source has an established TCP control connection to the server."""
+
+        destination_ip = self.hosts[demand["dst"]].IP()
+        output = source.cmd(
+            f"ss -tn 2>/dev/null | grep -F '{destination_ip}:{self.server_port}' "
+            f"| grep -E 'ESTAB' || true"
+        )
+        return bool(output.strip())
 
     def _wait_for_client_report(self, demand: dict, source, timeout_s: float) -> tuple[bool, str]:
         """Wait until the client emits an interval line, or report a connection error."""
@@ -99,6 +118,10 @@ class Telemetry:
             output = source.cmd(f"tail -n 20 {self._client_log_path(demand['id'])} 2>/dev/null")
             if Telemetry._parse_iperf_interval(output) is not None:
                 return True, output
+            # Buffered output can lag even on a healthy connection: an
+            # established TCP control channel means the client is connected.
+            if self._client_connected(demand, source):
+                return True, output
             lowered = output.lower()
             if "unable to connect" in lowered or "connection refused" in lowered:
                 return False, output
@@ -107,22 +130,28 @@ class Telemetry:
             time.sleep(0.25)
         return False, output
 
+    def _kill_client(self, demand: dict) -> None:
+        source = self.hosts[demand["src"]]
+        pid_path = self._client_pid_path(demand["id"])
+        source.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
+
     def _launch_client(self, demand: dict, duration_s: float, interval: float) -> None:
         source = self.hosts[demand["src"]]
         log_path = self._client_log_path(demand["id"])
-        pid_path = self._client_pid_path(demand["id"])
         command = self._client_command(demand, duration_s, interval)
         attempts = 1 + max(0, self.client_connect_retries)
         last_output = ""
         for attempt in range(attempts):
-            source.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
+            self._kill_client(demand)
             source.cmd(f"rm -f {log_path}")
-            source.cmd(f"{command} > {log_path} 2>&1 & echo $! > {pid_path}")
+            source.cmd(f"{command} > {log_path} 2>&1 & echo $! > {self._client_pid_path(demand['id'])}")
             started, last_output = self._wait_for_client_report(demand, source, self.client_start_timeout_s)
             if started:
                 return
             if attempt + 1 < attempts:
                 time.sleep(self.client_connect_backoff_s)
+        # Never leave an orphaned client behind on a failed start.
+        self._kill_client(demand)
         raise RuntimeError(
             f"iperf3 client {demand['id']} ({demand['src']}->{demand['dst']}) could not connect "
             f"after {attempts} attempt(s): {last_output.strip() or '(no output)'}"
@@ -131,14 +160,18 @@ class Telemetry:
     def start_clients(self, duration_s: float) -> None:
         self.stop_clients()
         interval = float(self.training["telemetry"].get("iperf_interval_s", 1.0))
+        failures: list[str] = []
         for demand in self.demands:
-            self._launch_client(demand, duration_s, interval)
+            try:
+                self._launch_client(demand, duration_s, interval)
+            except RuntimeError as error:
+                failures.append(str(error))
+        if failures:
+            raise RuntimeError("; ".join(failures))
 
     def stop_clients(self) -> None:
         for demand in self.demands:
-            source = self.hosts[demand["src"]]
-            pid_path = self._client_pid_path(demand["id"])
-            source.cmd(f"kill $(cat {pid_path} 2>/dev/null) 2>/dev/null; rm -f {pid_path}; true")
+            self._kill_client(demand)
 
     def diagnostics(self) -> dict:
         """Snapshot of server/client health, used when calibration fails."""

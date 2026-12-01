@@ -197,6 +197,10 @@ class SessionEngine:
         except Exception as error:  # noqa: BLE001 - surfaced to the operator
             self._set_state(ERROR)
             self._log("SESSION_START_FAILED", detail=str(error), diagnostics=self._diagnostics())
+            try:
+                self.runtime.stop()  # no orphan clients/servers/links after a failed start
+            except Exception:  # noqa: BLE001 - teardown must not mask the real error
+                pass
             raise
 
         self._initialize_session_state()
@@ -234,6 +238,10 @@ class SessionEngine:
         except Exception as error:  # noqa: BLE001
             self._set_state(ERROR)
             self._log("SESSION_RESET_FAILED", detail=str(error), diagnostics=self._diagnostics())
+            try:
+                self.runtime.stop()
+            except Exception:  # noqa: BLE001
+                pass
             raise
         self._initialize_session_state()
         self.rollback.clear()
