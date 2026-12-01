@@ -64,6 +64,11 @@ function renderStatus(snap) {
   el.className = cls;
 }
 
+function renderSessionMeta(snap) {
+  const el = $("session-meta");
+  el.textContent = `session ${snap.session_id || "\u2013"} \u00b7 log ${snap.log_path || "\u2013"}`;
+}
+
 function renderMetrics(snap) {
   $("m-state").textContent = snap.state;
   $("m-mode").textContent = snap.mode;
@@ -298,6 +303,7 @@ async function refresh() {
   state.snapshot = snap;
   state.models = models.available || [];
   renderStatus(snap);
+  renderSessionMeta(snap);
   renderMetrics(snap);
   renderDemands(snap);
   renderProtected(snap);
