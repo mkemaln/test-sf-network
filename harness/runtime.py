@@ -12,7 +12,6 @@ import time
 
 from shn.candidates import compute_candidates
 from shn.env.failure_injector import FailureInjector
-from shn.env.mininet_topo import build_network
 from shn.env.odl_adapter import ODLAdapter
 from shn.env.telemetry import Telemetry
 from shn.flows import lldp_rules, path_rules
@@ -34,36 +33,47 @@ class MininetRuntime:
         self._odl = training["odl"]
 
     def build(self) -> None:
-        self.network = build_network(self.topology)
-        self.dpid_map = {
-            switch: f"openflow:{int(self.network.get(switch).dpid, 16)}"
-            for switch in self.topology["switches"]
-        }
-        self.mac_map = {
-            host["name"]: self.network.get(host["name"]).MAC()
-            for host in self.topology["hosts"]
-        }
-        self.adapter = ODLAdapter(
-            self._odl["base_url"],
-            self._odl["username"],
-            self.password,
-            float(self._odl["timeout_s"]),
-            int(self._odl["retries"]),
-        )
-        self.link_specs = []
-        for link in self.topology["links"]:
-            port_a, port_b = self.network.topo.port(link["a"], link["b"])
-            self.link_specs.append(
-                (self.dpid_map[link["a"]], port_a, self.dpid_map[link["b"]], port_b, float(link["bw_mbps"]))
-            )
-        self.candidates = compute_candidates(self.topology, int(self.training["candidates"]["k"]))
-        self.telemetry = Telemetry(self.network, self.topology, self.training, self.adapter, self.link_specs)
-        self.telemetry.start_servers()  # verified: raises if a server never binds on the configured port
-        self.injector = FailureInjector(self.network)
-        rules = lldp_rules([self.dpid_map[switch] for switch in self.topology["switches"]])
-        self.adapter.install_rules(rules, [], False, 0)
+        from shn.env.mininet_topo import cleanup_network, make_network
 
-    def stop(self) -> None:
+        # A hard kill or a previous failed start leaves interfaces (e.g. h1-eth0)
+        # and OVS bridges behind; the next start then fails with
+        # "RTNETLINK answers: File exists". Recover before every build.
+        cleanup_network()
+        self.network = make_network(self.topology)
+        try:
+            self.network.start()
+            self.dpid_map = {
+                switch: f"openflow:{int(self.network.get(switch).dpid, 16)}"
+                for switch in self.topology["switches"]
+            }
+            self.mac_map = {
+                host["name"]: self.network.get(host["name"]).MAC()
+                for host in self.topology["hosts"]
+            }
+            self.adapter = ODLAdapter(
+                self._odl["base_url"],
+                self._odl["username"],
+                self.password,
+                float(self._odl["timeout_s"]),
+                int(self._odl["retries"]),
+            )
+            self.link_specs = []
+            for link in self.topology["links"]:
+                port_a, port_b = self.network.topo.port(link["a"], link["b"])
+                self.link_specs.append(
+                    (self.dpid_map[link["a"]], port_a, self.dpid_map[link["b"]], port_b, float(link["bw_mbps"]))
+                )
+            self.candidates = compute_candidates(self.topology, int(self.training["candidates"]["k"]))
+            self.telemetry = Telemetry(self.network, self.topology, self.training, self.adapter, self.link_specs)
+            self.telemetry.start_servers()  # raises if a server never binds on the configured port
+            self.injector = FailureInjector(self.network)
+            rules = lldp_rules([self.dpid_map[switch] for switch in self.topology["switches"]])
+            self.adapter.install_rules(rules, [], False, 0)
+        except Exception:
+            self._teardown_network(cleanup=True)
+            raise
+
+    def _teardown_network(self, *, cleanup: bool) -> None:
         if self.telemetry is not None:
             try:
                 self.telemetry.stop_clients()
@@ -75,8 +85,24 @@ class MininetRuntime:
             except Exception:  # noqa: BLE001
                 pass
         if self.network is not None:
-            self.network.stop()
-            self.network = None
+            try:
+                self.network.stop()
+            except Exception:  # noqa: BLE001 - still clear the handle
+                pass
+            finally:
+                self.network = None
+        self.telemetry = None
+        self.injector = None
+        if cleanup:
+            try:
+                from shn.env.mininet_topo import cleanup_network
+
+                cleanup_network()
+            except Exception:  # noqa: BLE001 - teardown must not mask the real error
+                pass
+
+    def stop(self) -> None:
+        self._teardown_network(cleanup=True)
 
     def port_lookup(self, switch: str, neighbor: str) -> int:
         return self.network.topo.port(switch, neighbor)[0]
@@ -130,7 +156,17 @@ class MininetRuntime:
         self.telemetry.start_clients(duration_s)
 
     def telemetry_diagnostics(self) -> dict:
-        return self.telemetry.diagnostics()
+        if self.telemetry is None:
+            return {
+                "built": self.network is not None,
+                "reason": "network build did not reach telemetry initialisation",
+            }
+        try:
+            diagnostics = self.telemetry.diagnostics()
+        except Exception as error:  # noqa: BLE001 - diagnostics must never raise
+            return {"built": self.network is not None, "error": str(error)}
+        diagnostics["built"] = self.network is not None
+        return diagnostics
 
     def stop_clients(self) -> None:
         self.telemetry.stop_clients()

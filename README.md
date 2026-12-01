@@ -110,6 +110,10 @@ host-to-host `ping` must succeed, before `iperf3` clients start; a refused clien
 If start still fails, the `SESSION_START_FAILED` record carries per-Demand sample counts, the last
 RTT/loss/throughput, and the iperf3 server/client log tails.
 
+Building a session runs Mininet's global cleanup (`mn -c`) first and after teardown, so a hard kill
+cannot leave `h1-eth0`/OVS state behind and poison the next start. Because that cleanup is global,
+it will also tear down any separate `sudo mn` instance running on the same VM.
+
 ### Troubleshooting "calibration did not collect N valid samples"
 
 This is a telemetry problem, never a model-weight problem — calibration runs before the model is

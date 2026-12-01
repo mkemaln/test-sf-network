@@ -61,6 +61,21 @@ def test_happy_path_reaches_ready(tmp_path):
     assert engine.state == READY
 
 
+def test_build_failure_is_logged_with_diagnostics(tmp_path):
+    engine, runtime, audit = build_engine(tmp_path)
+
+    def fail():
+        raise RuntimeError("RTNETLINK answers: File exists")
+
+    runtime.build = fail
+    with pytest.raises(RuntimeError, match="File exists"):
+        engine.start_session()
+    assert engine.state == ERROR
+    record = [r for r in audit.filter() if r["event"] == "SESSION_START_FAILED"][-1]
+    assert "File exists" in record["detail"]
+    assert record["diagnostics"]["diagnostics"] == "fake"
+
+
 def test_shutdown_stops_runtime_and_sets_idle(tmp_path):
     engine, runtime, audit = build_engine(tmp_path)
     engine.start_session()
