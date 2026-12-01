@@ -95,13 +95,32 @@ Mininet works (inside the VM, as root), because it owns the emulated network and
 
 ```bash
 export ODL_PASSWORD=<password>
-sudo ODL_PASSWORD=$ODL_PASSWORD .venv/bin/python scripts/serve_harness.py --host 0.0.0.0 --port 8090
+sudo env "PATH=$PATH" "ODL_PASSWORD=$ODL_PASSWORD" python3 scripts/serve_harness.py --host 0.0.0.0 --port 8090
 ```
 
 Open `http://<vm-ip>:8090`. Demo flow: **Start session** → **Load model** → **Start Agent** →
 **Inject hard down** → watch the reroute → **Roll back** → **Stop Agent**. Harness settings (rate
-limit, rollback depth, log rotation, health timeouts) live in `configs/runtime.yaml`. Audit records
-are written to `logs/<session>.jsonl` and exportable as CSV/JSON from the dashboard.
+limit, rollback depth, log rotation, health timeouts) live in `configs/runtime.yaml`; iperf3 port,
+server-readiness, and client-retry knobs live in `configs/training.yaml → telemetry`. Audit records
+are written to `logs/<session>.jsonl` (path also shown in the dashboard header) and exportable as
+CSV/JSON.
+
+Session start checks the data plane before sampling: servers must bind on the configured port, and a
+host-to-host `ping` must succeed, before `iperf3` clients start; a refused client is relaunched once.
+If start still fails, the `SESSION_START_FAILED` record carries per-Demand sample counts, the last
+RTT/loss/throughput, and the iperf3 server/client log tails.
+
+### Troubleshooting "calibration did not collect N valid samples"
+
+This is a telemetry problem, never a model-weight problem — calibration runs before the model is
+used. Check, in order:
+
+```bash
+grep SESSION_START_FAILED logs/*.jsonl | tail -1        # includes diagnostics in the record
+tail -n 20 /tmp/shn_d1.log /tmp/shn_d2.log              # "unable to connect" => server not bound
+tail -n 20 /tmp/shn_iperf_server_h2.log /tmp/shn_iperf_server_h3.log
+pgrep -af iperf3                                        # is anything actually serving?
+```
 
 ## Tests
 
