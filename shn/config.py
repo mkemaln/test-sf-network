@@ -6,6 +6,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = ROOT / "configs"
+TOPOLOGY_FINGERPRINT_FILE = "topology.sha256"
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -47,6 +48,18 @@ def load_topology(path: str | Path | None = None) -> dict[str, Any]:
         if float(demand["rate_mbps"]) <= 0:
             raise ValueError(f"demand rate must be positive: {demand}")
     return data
+
+
+def topology_fingerprint(topology: dict[str, Any]) -> str:
+    import hashlib
+
+    canonical = yaml.safe_dump(topology, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def write_topology_fingerprint(run_dir: str | Path, topology: dict[str, Any]) -> None:
+    Path(run_dir).mkdir(parents=True, exist_ok=True)
+    (Path(run_dir) / "topology.sha256").write_text(topology_fingerprint(topology), encoding="utf-8")
 
 
 def load_training(path: str | Path | None = None) -> dict[str, Any]:

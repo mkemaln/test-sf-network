@@ -4,5 +4,6 @@ __pycache__/
 .pytest_cache/
 runs/
 results/
+logs/
 odl/
 *.tar.gz

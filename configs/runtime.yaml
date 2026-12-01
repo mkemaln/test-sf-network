@@ -1,0 +1,28 @@
+# Harness-only settings. Shared constants (k, decision interval, recovery,
+# telemetry caps, flow priorities, ODL timeouts) live in training.yaml.
+session:
+  duration_s: 3600
+  topology_discovery_s: 60
+  calibration_intervals: 5
+  calibration_timeout_s: 60
+ui:
+  refresh_hz: 1.0
+guardrails:
+  rate_limit_max: 3
+  rate_limit_window_s: 10.0
+  rollback_depth: 10
+failure:
+  allow_random: true
+logging:
+  dir: logs
+  max_bytes: 10485760
+  backup_count: 5
+health:
+  poll_timeout_s: 2.0
+  poll_failures_before_pause: 3
+model:
+  allow_upload: false
+  default: results/dqn_seed0/model.zip
+demo:
+  # Exposed /api/failures/inject requires the link to be a real topology link.
+  allowed_links_from_topology: true

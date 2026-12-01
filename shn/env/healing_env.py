@@ -10,6 +10,7 @@ from shn.env.failure_injector import FailureInjector
 from shn.env.mininet_topo import build_network
 from shn.env.odl_adapter import FlowRule, ODLAdapter, ODLRequestError, ODLUnsafeStateError
 from shn.env.telemetry import Telemetry
+from shn.flows import lldp_rules, path_rules
 from shn.metrics import (
     AvailabilityTracker,
     DemandQoS,
@@ -18,42 +19,7 @@ from shn.metrics import (
     compute_reward,
     meets_acceptable,
 )
-
-
-def _flow_body(flow_id: str, priority: int, source_mac: str, destination_mac: str, output_port: int) -> dict:
-    return {
-        "flow": {
-            "id": flow_id,
-            "table_id": 0,
-            "priority": priority,
-            "idle-timeout": 0,
-            "hard-timeout": 0,
-            "match": {
-                "ethernet-match": {
-                    "ethernet-source": {"address": source_mac},
-                    "ethernet-destination": {"address": destination_mac},
-                }
-            },
-            "instructions": {
-                "instruction": [
-                    {
-                        "order": 0,
-                        "apply-actions": {
-                            "action": [
-                                {
-                                    "order": 0,
-                                    "output-action": {
-                                        "output-node-connector": str(output_port),
-                                        "max-length": 65535,
-                                    },
-                                }
-                            ]
-                        },
-                    }
-                ]
-            },
-        }
-    }
+from shn.observation import build_observation
 
 
 class HealingEnv(gym.Env):
@@ -148,43 +114,8 @@ class HealingEnv(gym.Env):
         self._wait_for_topology()
 
     def _install_lldp_rules(self) -> None:
-        lldp_body = {
-            "flow": {
-                "id": "lldp-to-controller",
-                "table_id": 0,
-                "priority": 100,
-                "idle-timeout": 0,
-                "hard-timeout": 0,
-                "match": {
-                    "ethernet-match": {
-                        "ethernet-type": {"type": 35020}
-                    }
-                },
-                "instructions": {
-                    "instruction": [
-                        {
-                            "order": 0,
-                            "apply-actions": {
-                                "action": [
-                                    {
-                                        "order": 0,
-                                        "output-action": {
-                                            "output-node-connector": "CONTROLLER",
-                                            "max-length": 65535,
-                                        },
-                                    }
-                                ]
-                            },
-                        }
-                    ]
-                },
-            }
-        }
-        lldp_rules = [
-            FlowRule(self.dpid_map[switch], "lldp-to-controller", lldp_body)
-            for switch in self.topology["switches"]
-        ]
-        self.adapter.install_rules(lldp_rules, [], False, 0)
+        rules = lldp_rules([self.dpid_map[switch] for switch in self.topology["switches"]])
+        self.adapter.install_rules(rules, [], False, 0)
 
     def _wait_for_topology(self, timeout_s: float = 60.0) -> None:
         expected = {
@@ -215,46 +146,14 @@ class HealingEnv(gym.Env):
             self.adapter.install_rules(rules, [], self.verify_flows, self.flow_verify_timeout_s)
 
     def _path_rules(self, demand: dict, path: CandidatePath, priority: int) -> list[FlowRule]:
-        source_mac = self.mac_map[demand["src"]]
-        destination_mac = self.mac_map[demand["dst"]]
-        rules: list[FlowRule] = []
-        switches = path.switches
-        for index, switch in enumerate(switches):
-            next_hop = switches[index + 1] if index + 1 < len(switches) else demand["dst"]
-            output_port = self.network.topo.port(switch, next_hop)[0]
-            node = self.dpid_map[switch]
-            rules.append(
-                FlowRule(
-                    node,
-                    f"{demand['id']}-p{path.index}-f",
-                    _flow_body(
-                        f"{demand['id']}-p{path.index}-f",
-                        priority,
-                        source_mac,
-                        destination_mac,
-                        output_port,
-                    ),
-                )
-            )
-        for index in reversed(range(len(switches))):
-            switch = switches[index]
-            next_hop = switches[index - 1] if index > 0 else demand["src"]
-            output_port = self.network.topo.port(switch, next_hop)[0]
-            node = self.dpid_map[switch]
-            rules.append(
-                FlowRule(
-                    node,
-                    f"{demand['id']}-p{path.index}-r",
-                    _flow_body(
-                        f"{demand['id']}-p{path.index}-r",
-                        priority,
-                        destination_mac,
-                        source_mac,
-                        output_port,
-                    ),
-                )
-            )
-        return rules
+        return path_rules(
+            demand,
+            path,
+            priority,
+            self.mac_map,
+            self.dpid_map,
+            lambda switch, neighbor: self.network.topo.port(switch, neighbor)[0],
+        )
 
     def _install_path(self, demand_index: int, path_index: int) -> None:
         demand = self.demands[demand_index]
@@ -285,20 +184,14 @@ class HealingEnv(gym.Env):
         return {"link": link, "onset_s": float(onset)}
 
     def _build_observation(self, link_features: np.ndarray, qos: dict[str, DemandQoS]) -> np.ndarray:
-        values = [*link_features.tolist()]
-        cap = float(self.training["telemetry"]["rtt_cap_s"])
-        for index, demand in enumerate(self.demands):
-            demand_qos = qos[demand["id"]]
-            path_index = self.current_paths[index].index
-            values.extend(
-                [
-                    min(1.0, demand_qos.rtt_s / cap),
-                    demand_qos.loss,
-                    demand_qos.delivered_ratio,
-                    *[float(path_index == candidate) for candidate in range(self.k)],
-                ]
-            )
-        return np.asarray(values, dtype=np.float32)
+        return build_observation(
+            link_features,
+            qos,
+            [demand["id"] for demand in self.demands],
+            [path.index for path in self.current_paths],
+            self.k,
+            float(self.training["telemetry"]["rtt_cap_s"]),
+        )
 
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)

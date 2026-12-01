@@ -87,6 +87,22 @@ export ODL_PASSWORD=<password>
 
 Output includes, per algorithm: per-seed summaries, mean ± std **across seeds**, and per-scenario aggregates, for recovery rate, availability, time-to-Recovery, and cumulative reward.
 
+## Run the harness (demo)
+
+The runtime harness wraps a trained `.zip` into a live Agent over Mininet + OpenDaylight and
+serves a monitoring dashboard. Specification: [`SRS-program.md`](SRS-program.md). It must run where
+Mininet works (inside the VM, as root), because it owns the emulated network and injects failures.
+
+```bash
+export ODL_PASSWORD=<password>
+sudo ODL_PASSWORD=$ODL_PASSWORD .venv/bin/python scripts/serve_harness.py --host 0.0.0.0 --port 8090
+```
+
+Open `http://<vm-ip>:8090`. Demo flow: **Start session** → **Load model** → **Start Agent** →
+**Inject hard down** → watch the reroute → **Roll back** → **Stop Agent**. Harness settings (rate
+limit, rollback depth, log rotation, health timeouts) live in `configs/runtime.yaml`. Audit records
+are written to `logs/<session>.jsonl` and exportable as CSV/JSON from the dashboard.
+
 ## Tests
 
 ```bash

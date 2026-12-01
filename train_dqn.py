@@ -8,7 +8,7 @@ from stable_baselines3.common.utils import set_random_seed
 
 from shn.candidates import compute_candidates
 from shn.callbacks import TrainingMetricsCallback
-from shn.config import ROOT, load_topology, load_training
+from shn.config import ROOT, load_topology, load_training, write_topology_fingerprint
 from shn.env.healing_env import HealingEnv
 
 
@@ -70,6 +70,7 @@ def main():
         "hyperparameters": cfg,
     }
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    write_topology_fingerprint(run_dir, load_topology())
 
 
 if __name__ == "__main__":
