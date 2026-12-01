@@ -186,6 +186,7 @@ class SessionEngine:
             if discovered != expected:
                 raise SessionError(f"OpenDaylight discovered {discovered}/{expected} expected links")
             self._reset_flows()
+            self._set_initial_paths()
             reachable, total = self.runtime.wait_for_datapath(self.runtime_config.datapath_timeout_s)
             if reachable != total:
                 raise SessionError(
@@ -227,6 +228,7 @@ class SessionEngine:
             self.runtime.stop_clients()
             self.runtime.start_servers()
             self._reset_flows()
+            self._set_initial_paths()
             reachable, total = self.runtime.wait_for_datapath(self.runtime_config.datapath_timeout_s)
             if reachable != total:
                 raise SessionError(
@@ -248,11 +250,14 @@ class SessionEngine:
         self._set_state(READY)
         self._log("SESSION_RESET", detail="links restored, flows reset, telemetry re-calibrated")
 
-    def _initialize_session_state(self) -> None:
+    def _set_initial_paths(self) -> None:
         self.active_paths = [
             self.candidates[index][int(demand["initial_path"])]
             for index, demand in enumerate(self.demands)
         ]
+
+    def _initialize_session_state(self) -> None:
+        self._set_initial_paths()
         self.recovery_tracker = RecoveryTracker([demand["id"] for demand in self.demands], self.recovery_config)
         self.availability_tracker = AvailabilityTracker()
         self.failure_injected = False
@@ -324,6 +329,7 @@ class SessionEngine:
                 "loss": round(float(qos.loss), 4),
                 "delivered_ratio": round(float(qos.delivered_ratio), 4),
                 "valid": bool(qos.valid),
+                "source": qos.source,
             }
             for demand_id, qos in self.last_qos.items()
         }
@@ -883,6 +889,7 @@ class SessionEngine:
                     "loss": round(float(demand_qos.loss), 4),
                     "delivered_ratio": round(float(demand_qos.delivered_ratio), 4),
                     "valid": bool(demand_qos.valid),
+                    "source": demand_qos.source,
                     "path": self.active_paths[index].index if index < len(self.active_paths) else None,
                 }
             )
@@ -934,6 +941,7 @@ class SessionEngine:
                 "loss": round(float(value.loss), 4),
                 "delivered_ratio": round(float(value.delivered_ratio), 4),
                 "valid": bool(value.valid),
+                "source": value.source,
             }
             for demand_id, value in self.last_qos.items()
         }

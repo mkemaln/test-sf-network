@@ -100,6 +100,7 @@ function renderDemands(snap) {
         <span>RTT ${qos.rtt_s ? (qos.rtt_s * 1000).toFixed(1) + " ms" : "\u2013"}</span>
         <span>loss ${fmtPercent(qos.loss)}</span>
         <span>delivered ${fmtPercent(qos.delivered_ratio)}</span>
+        <span>source ${qos.source || "\u2013"}</span>
         <span>hops ${active ? active.hops : "\u2013"}</span>
         <span>delay ${active ? active.delay_ms + " ms" : "\u2013"}</span>
       </div>`;

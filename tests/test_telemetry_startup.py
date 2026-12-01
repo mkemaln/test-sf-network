@@ -14,12 +14,15 @@ class FakeHost:
         self.client_always_refuses = False
         self.always_reports = False
         self.connected = False
+        self.log_size = 0
 
     def IP(self):
         return self._ip
 
     def cmd(self, command):
         self.calls.append(command)
+        if "wc -c <" in command:
+            return str(self.log_size)
         if "iperf3 -s -p" in command:
             self.listening = True
             return ""
@@ -51,6 +54,8 @@ def make_telemetry(tmp_path, h1, h2, **overrides):
         "client_start_timeout_s": 0.3,
         "client_connect_retries": 1,
         "client_connect_backoff_s": 0.0,
+        "rtt_cap_s": 0.2,
+        "qos_fallback": "ping",
         **overrides,
     }
     topology = {"demands": [{"id": "d1", "src": "h1", "dst": "h2", "rate_mbps": 5}]}

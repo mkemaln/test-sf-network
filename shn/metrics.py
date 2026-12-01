@@ -7,6 +7,7 @@ class DemandQoS:
     loss: float
     rtt_s: float
     valid: bool = True
+    source: str = "iperf"
 
 
 @dataclass(frozen=True)

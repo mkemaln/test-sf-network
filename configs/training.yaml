@@ -30,6 +30,7 @@ telemetry:
   client_connect_retries: 1
   client_connect_backoff_s: 1
   force_flush: true
+  qos_fallback: ping
 odl:
   base_url: http://127.0.0.1:8181
   username: admin

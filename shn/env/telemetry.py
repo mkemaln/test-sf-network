@@ -24,6 +24,9 @@ class Telemetry:
         self.client_connect_retries = int(telemetry_config.get("client_connect_retries", 1))
         self.client_connect_backoff_s = float(telemetry_config.get("client_connect_backoff_s", 1.0))
         self.force_flush = bool(telemetry_config.get("force_flush", True))
+        self.qos_fallback = str(telemetry_config.get("qos_fallback", "ping")).lower()
+        self.server_offsets: dict[str, int] = {}
+        self.last_iperf_end: dict[str, float] = {}
 
     @property
     def _flush_flag(self) -> str:
@@ -109,6 +112,27 @@ class Telemetry:
         )
         return bool(output.strip())
 
+    def _read_server_output(self, destination: str) -> str:
+        """Read server-side output produced since clients started.
+
+        Server logs append across tests, so only bytes after the captured offset
+        belong to the current run.
+        """
+
+        log_path = self._server_log_path(destination)
+        offset = self.server_offsets.get(destination, 0)
+        host = self.hosts[destination]
+        if offset > 0:
+            return host.cmd(f"tail -c +{offset + 1} {log_path} 2>/dev/null | tail -n 20")
+        return host.cmd(f"tail -n 20 {log_path} 2>/dev/null")
+
+    def _capture_server_offsets(self) -> None:
+        self.server_offsets = {}
+        for destination in {demand["dst"] for demand in self.demands}:
+            host = self.hosts[destination]
+            size = host.cmd(f"wc -c < {self._server_log_path(destination)} 2>/dev/null").strip()
+            self.server_offsets[destination] = int(size) if size.isdigit() else 0
+
     def _wait_for_client_report(self, demand: dict, source, timeout_s: float) -> tuple[bool, str]:
         """Wait until the client emits an interval line, or report a connection error."""
 
@@ -116,6 +140,8 @@ class Telemetry:
         output = ""
         while time.monotonic() < deadline:
             output = source.cmd(f"tail -n 20 {self._client_log_path(demand['id'])} 2>/dev/null")
+            if Telemetry._parse_client_interval(output):
+                return True, output
             if Telemetry._parse_iperf_interval(output) is not None:
                 return True, output
             # Buffered output can lag even on a healthy connection: an
@@ -159,6 +185,8 @@ class Telemetry:
 
     def start_clients(self, duration_s: float) -> None:
         self.stop_clients()
+        self._capture_server_offsets()
+        self.last_iperf_end = {}
         interval = float(self.training["telemetry"].get("iperf_interval_s", 1.0))
         failures: list[str] = []
         for demand in self.demands:
@@ -182,6 +210,7 @@ class Telemetry:
             result["servers"][destination] = {
                 "listening": self._server_is_listening(destination),
                 "pid": host.cmd(f"cat {self._server_pid_path(destination)} 2>/dev/null").strip(),
+                "log_offset": self.server_offsets.get(destination, 0),
                 "log_tail": host.cmd(f"tail -n 20 {self._server_log_path(destination)} 2>/dev/null").strip(),
             }
         for demand in self.demands:
@@ -220,16 +249,22 @@ class Telemetry:
                 process.wait()
             ping_outputs[demand["id"]] = process.stdout.read().decode("utf-8", "replace") if process.stdout else ""
 
-        iperf_outputs: dict[str, str] = {}
+        client_outputs: dict[str, str] = {}
+        server_outputs: dict[str, str] = {}
         for demand in self.demands:
             source = self.hosts[demand["src"]]
-            iperf_outputs[demand["id"]] = source.cmd(f"tail -n 5 /tmp/shn_{demand['id']}.log 2>/dev/null")
+            client_outputs[demand["id"]] = source.cmd(
+                f"tail -n 20 {self._client_log_path(demand['id'])} 2>/dev/null"
+            )
+            server_outputs[demand["id"]] = self._read_server_output(demand["dst"])
 
         after = self.adapter.get_port_stats()
         elapsed = max(time.monotonic() - started, duration_s)
         topology_links = self.adapter.get_topology_links()
         self.previous_stats = after
-        return self._link_features(before, after, topology_links, elapsed), self._demand_qos(ping_outputs, iperf_outputs)
+        return self._link_features(before, after, topology_links, elapsed), self._demand_qos(
+            ping_outputs, client_outputs, server_outputs
+        )
 
     def _link_features(self, before: dict, after: dict, topology_links: set, elapsed: float) -> np.ndarray:
         features = np.zeros(3 * len(self.link_specs), dtype=np.float32)
@@ -247,40 +282,122 @@ class Telemetry:
             features[index * 3:index * 3 + 3] = (up, utilization, loss)
         return features
 
-    def _demand_qos(self, ping_outputs: dict[str, str], iperf_outputs: dict[str, str]) -> dict[str, DemandQoS]:
+    def _demand_qos(
+        self,
+        ping_outputs: dict[str, str],
+        client_outputs: dict[str, str],
+        server_outputs: dict[str, str],
+    ) -> dict[str, DemandQoS]:
+        """Build Demand QoS from the receiver side where possible.
+
+        iperf3 prints UDP loss/jitter on the **server** (receiver); the client
+        (sender) only prints transfer/bitrate. Parsing the client log therefore
+        never yields a loss figure on most versions, so prefer the server
+        output, then the client (for versions that do print loss), then an
+        explicit ping fallback.
+        """
+
         result = {}
         cap = float(self.training["telemetry"]["rtt_cap_s"])
         for demand in self.demands:
-            ping_loss, rtt_s = self._parse_ping(ping_outputs.get(demand["id"], ""), cap)
-            iperf = self._parse_iperf_interval(iperf_outputs.get(demand["id"], ""))
-            if iperf is None:
-                result[demand["id"]] = DemandQoS(delivered_ratio=0.0, loss=0.0, rtt_s=rtt_s, valid=False)
-            else:
+            ping_loss, rtt_s, ping_valid = self._parse_ping_ex(ping_outputs.get(demand["id"], ""), cap)
+            server = self._fresh_interval(
+                f"server:{demand['id']}", server_outputs.get(demand["id"], "")
+            )
+            client = self._fresh_interval(
+                f"client:{demand['id']}", client_outputs.get(demand["id"], "")
+            )
+            iperf = server or client
+            if iperf is not None:
                 delivered_ratio, loss = iperf
+                source = "server" if server is not None else "client"
                 result[demand["id"]] = DemandQoS(
                     delivered_ratio=delivered_ratio,
                     loss=max(loss, ping_loss),
                     rtt_s=rtt_s,
                     valid=True,
+                    source=source,
+                )
+            elif self.qos_fallback == "ping" and ping_valid:
+                # Last resort for demo robustness: ping still observes loss and
+                # RTT, so treat delivered ratio as 1 - ping loss.
+                result[demand["id"]] = DemandQoS(
+                    delivered_ratio=max(0.0, 1.0 - ping_loss),
+                    loss=ping_loss,
+                    rtt_s=rtt_s,
+                    valid=True,
+                    source="ping",
+                )
+            else:
+                result[demand["id"]] = DemandQoS(
+                    delivered_ratio=0.0, loss=0.0, rtt_s=rtt_s, valid=False, source="none"
                 )
         return result
 
     @staticmethod
-    def _parse_ping(output: str, cap: float) -> tuple[float, float]:
+    def _parse_ping_ex(output: str, cap: float) -> tuple[float, float, bool]:
         loss_match = re.search(r"(\d+(?:\.\d+)?)% packet loss", output)
         rtt_match = re.search(r"= [\d.]+/([\d.]+)/", output)
+        valid = loss_match is not None
         loss = float(loss_match.group(1)) / 100 if loss_match else 1.0
         rtt = float(rtt_match.group(1)) / 1000 if rtt_match else cap
-        return min(1.0, loss), min(cap, rtt)
+        return min(1.0, loss), min(cap, rtt), valid
 
     @staticmethod
-    def _parse_iperf_interval(output: str) -> tuple[float, float] | None:
-        matches = re.findall(r"(\d+)/(\d+)\s+\(([\d.]+)%\)", output)
+    def _parse_ping(output: str, cap: float) -> tuple[float, float]:
+        loss, rtt, _valid = Telemetry._parse_ping_ex(output, cap)
+        return loss, rtt
+
+    @staticmethod
+    def _parse_iperf_interval_ex(output: str) -> tuple[float, float, float] | None:
+        """Return ``(delivered_ratio, loss, interval_end_s)`` from an output segment."""
+
+        matches = re.findall(
+            r"\[\s*\d+\]\s+[\d.]+-([\d.]+)\s+sec[^\n]*?(\d+)\s*/\s*(\d+)\s+\(\s*([\d.]+)\s*%\)",
+            output,
+        )
         if not matches:
             return None
-        lost, total, _percent = matches[-1]
+        end_s, lost, total, _percent = matches[-1]
         total_int = int(total)
         if total_int == 0:
             return None
         loss = int(lost) / total_int
-        return max(0.0, 1.0 - loss), min(1.0, loss)
+        return max(0.0, 1.0 - loss), min(1.0, loss), float(end_s)
+
+    @staticmethod
+    def _parse_iperf_interval(output: str) -> tuple[float, float] | None:
+        """Parse ``lost/total (%)`` from UDP receiver (or sender) output."""
+
+        parsed = Telemetry._parse_iperf_interval_ex(output)
+        if parsed is None:
+            return None
+        delivered, loss, _end = parsed
+        return delivered, loss
+
+    def _fresh_interval(self, key: str, output: str) -> tuple[float, float] | None:
+        """Parse an interval only if it is newer than the last one seen for ``key``.
+
+        When a link fails the receiver stops emitting new intervals; without this
+        guard the last pre-failure "0% loss" line would keep masquerading as
+        healthy telemetry.
+        """
+
+        parsed = self._parse_iperf_interval_ex(output)
+        if parsed is None:
+            return None
+        delivered, loss, end_s = parsed
+        last = self.last_iperf_end.get(key)
+        if last is not None and end_s <= last:
+            return None
+        self.last_iperf_end[key] = end_s
+        return delivered, loss
+
+    @staticmethod
+    def _parse_client_interval(output: str) -> bool:
+        """True if the output contains an iperf3 interval line (loss column optional)."""
+
+        return re.search(
+            r"\[\s*\d+\]\s+[\d.]+-[\d.]+\s+sec\s+[\d.]+\s+[KMG]?Bytes\s+[\d.]+\s+[KMG]?bits/sec",
+            output,
+        ) is not None

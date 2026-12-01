@@ -126,6 +126,16 @@ tail -n 20 /tmp/shn_iperf_server_h2.log /tmp/shn_iperf_server_h3.log
 pgrep -af iperf3                                        # is anything actually serving?
 ```
 
+UDP loss/jitter is printed by the iperf3 **server** (receiver), not the client (sender), so the
+harness parses `/tmp/shn_iperf_server_<host>.log` for delivered ratio and loss. A per-session byte
+offset isolates the current test from older lines. If neither iperf side yields a parseable interval,
+`telemetry.qos_fallback: ping` derives delivery/loss from the ping series instead of marking the
+sample invalid — the dashboard shows the `source` (`server`, `client`, `ping`, `none`).
+
+If an old daemonized `iperf3 --server --interval 0` from a previous build is left on the VM, it can
+hold port 5201 in a host namespace and has no interval output. Kill strays once with
+`sudo pkill -x iperf3` before starting the harness.
+
 ## Tests
 
 ```bash
