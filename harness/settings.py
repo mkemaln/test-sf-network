@@ -19,6 +19,7 @@ class CompatibilityError(RuntimeError):
 class RuntimeConfig:
     session_duration_s: float
     topology_discovery_s: float
+    datapath_timeout_s: float
     calibration_intervals: int
     calibration_timeout_s: float
     refresh_hz: float
@@ -42,6 +43,7 @@ def load_runtime(path: str | Path | None = None) -> RuntimeConfig:
     return RuntimeConfig(
         session_duration_s=float(data["session"]["duration_s"]),
         topology_discovery_s=float(data["session"]["topology_discovery_s"]),
+        datapath_timeout_s=float(data["session"].get("datapath_timeout_s", 20.0)),
         calibration_intervals=int(data["session"]["calibration_intervals"]),
         calibration_timeout_s=float(data["session"]["calibration_timeout_s"]),
         refresh_hz=float(data["ui"]["refresh_hz"]),

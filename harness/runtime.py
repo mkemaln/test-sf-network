@@ -58,7 +58,7 @@ class MininetRuntime:
             )
         self.candidates = compute_candidates(self.topology, int(self.training["candidates"]["k"]))
         self.telemetry = Telemetry(self.network, self.topology, self.training, self.adapter, self.link_specs)
-        self.telemetry.start_servers()
+        self.telemetry.start_servers()  # verified: raises if a server never binds on the configured port
         self.injector = FailureInjector(self.network)
         rules = lldp_rules([self.dpid_map[switch] for switch in self.topology["switches"]])
         self.adapter.install_rules(rules, [], False, 0)
@@ -104,8 +104,33 @@ class MininetRuntime:
     def get_port_stats(self) -> dict:
         return self.adapter.get_port_stats()
 
+    def wait_for_datapath(self, timeout_s: float) -> tuple[int, int]:
+        """Return (demands that can ping their destination, total demands)."""
+
+        deadline = time.monotonic() + timeout_s
+        total = len(self.topology["demands"])
+        reachable = 0
+        while time.monotonic() < deadline:
+            reachable = 0
+            for demand in self.topology["demands"]:
+                source = self.network.get(demand["src"])
+                destination_ip = self.network.get(demand["dst"]).IP()
+                output = source.cmd(f"ping -c 1 -W 1 {destination_ip} 2>/dev/null")
+                if " 0% packet loss" in output:
+                    reachable += 1
+            if reachable == total:
+                return reachable, total
+            time.sleep(0.5)
+        return reachable, total
+
+    def start_servers(self) -> None:
+        self.telemetry.start_servers()
+
     def start_clients(self, duration_s: float) -> None:
         self.telemetry.start_clients(duration_s)
+
+    def telemetry_diagnostics(self) -> dict:
+        return self.telemetry.diagnostics()
 
     def stop_clients(self) -> None:
         self.telemetry.stop_clients()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -134,7 +135,21 @@ def create_app(runtime_config: RuntimeConfig | None = None) -> FastAPI:
     config = runtime_config or load_runtime()
     context = HarnessContext(config)
 
-    app = FastAPI(title="Self-Healing Network Harness", version="2.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            # Ctrl-C / uvicorn shutdown must tear down Mininet, clients, and links
+            # even when the Agent is mid-run; otherwise stale OVS state lingers.
+            engine = context.engine
+            if engine is not None:
+                try:
+                    engine.shutdown()
+                except Exception:  # noqa: BLE001 - best-effort shutdown
+                    pass
+
+    app = FastAPI(title="Self-Healing Network Harness", version="2.0", lifespan=lifespan)
     app.state.context = context
 
     if WEB_DIR.is_dir():

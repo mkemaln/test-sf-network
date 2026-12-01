@@ -36,6 +36,7 @@ def client(tmp_path, monkeypatch):
     config = RuntimeConfig(
         session_duration_s=60,
         topology_discovery_s=1,
+        datapath_timeout_s=1,
         calibration_intervals=1,
         calibration_timeout_s=5,
         refresh_hz=1.0,

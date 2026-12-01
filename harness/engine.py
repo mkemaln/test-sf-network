@@ -186,12 +186,17 @@ class SessionEngine:
             if discovered != expected:
                 raise SessionError(f"OpenDaylight discovered {discovered}/{expected} expected links")
             self._reset_flows()
+            reachable, total = self.runtime.wait_for_datapath(self.runtime_config.datapath_timeout_s)
+            if reachable != total:
+                raise SessionError(
+                    f"datapath not ready: {reachable}/{total} Traffic Demands reachable via ping before telemetry start"
+                )
             self.runtime.start_clients(self.runtime_config.session_duration_s + 5.0)
             self.runtime.set_baseline_stats(self.runtime.get_port_stats())
             self._calibrate()
         except Exception as error:  # noqa: BLE001 - surfaced to the operator
             self._set_state(ERROR)
-            self._log("SESSION_START_FAILED", detail=str(error))
+            self._log("SESSION_START_FAILED", detail=str(error), diagnostics=self._diagnostics())
             raise
 
         self._initialize_session_state()
@@ -216,13 +221,19 @@ class SessionEngine:
             self.guardrails.set_enabled(False)
             self.runtime.restore()
             self.runtime.stop_clients()
+            self.runtime.start_servers()
             self._reset_flows()
+            reachable, total = self.runtime.wait_for_datapath(self.runtime_config.datapath_timeout_s)
+            if reachable != total:
+                raise SessionError(
+                    f"datapath not ready: {reachable}/{total} Traffic Demands reachable via ping before telemetry start"
+                )
             self.runtime.start_clients(self.runtime_config.session_duration_s + 5.0)
             self.runtime.set_baseline_stats(self.runtime.get_port_stats())
             self._calibrate()
         except Exception as error:  # noqa: BLE001
             self._set_state(ERROR)
-            self._log("SESSION_RESET_FAILED", detail=str(error))
+            self._log("SESSION_RESET_FAILED", detail=str(error), diagnostics=self._diagnostics())
             raise
         self._initialize_session_state()
         self.rollback.clear()
@@ -298,10 +309,27 @@ class SessionEngine:
             for demand_id, values in samples.items()
         }
         self.rtt_samples = samples
+        counts = {demand_id: len(values) for demand_id, values in samples.items()}
+        last = {
+            demand_id: {
+                "rtt_s": round(float(qos.rtt_s), 4),
+                "loss": round(float(qos.loss), 4),
+                "delivered_ratio": round(float(qos.delivered_ratio), 4),
+                "valid": bool(qos.valid),
+            }
+            for demand_id, qos in self.last_qos.items()
+        }
         raise SessionError(
             f"RTT calibration did not collect {needed} valid samples per Demand within "
-            f"{self.runtime_config.calibration_timeout_s:.0f}s"
+            f"{self.runtime_config.calibration_timeout_s:.0f}s "
+            f"(collected {counts}, last sample {last})"
         )
+
+    def _diagnostics(self) -> dict:
+        try:
+            return self.runtime.telemetry_diagnostics()
+        except Exception as error:  # noqa: BLE001 - diagnostics must never mask the real error
+            return {"error": f"telemetry diagnostics failed: {error}"}
 
     # -------------------------------------------------------------- agent loop
 
@@ -385,6 +413,27 @@ class SessionEngine:
             elapsed = self.clock() - started
             if elapsed < self.delta_s:
                 time.sleep(self.delta_s - elapsed)
+
+    def shutdown(self) -> None:
+        """Stop the loop and tear down the emulated network (called on app exit)."""
+
+        self._thread_running = False
+        with self._condition:
+            self._cancel_proposal("harness shutting down")
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        try:
+            self.guardrails.set_enabled(False)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.runtime.stop()
+        except Exception:  # noqa: BLE001 - best-effort teardown
+            pass
+        self._set_state(IDLE)
+        self._log("HARNESS_SHUTDOWN", detail="network and telemetry stopped")
 
     def _stop_thread(self) -> None:
         self._thread_running = False
@@ -884,6 +933,7 @@ class SessionEngine:
             "state": state,
             "mode": mode,
             "session_id": self.session_id,
+            "log_path": str(self.audit.writer.path),
             "session_elapsed_s": round(self._elapsed(), 1),
             "model": (
                 {

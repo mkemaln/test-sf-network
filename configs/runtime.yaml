@@ -3,6 +3,7 @@
 session:
   duration_s: 3600
   topology_discovery_s: 60
+  datapath_timeout_s: 20
   calibration_intervals: 5
   calibration_timeout_s: 60
 ui:

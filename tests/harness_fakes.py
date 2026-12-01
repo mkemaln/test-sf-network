@@ -52,6 +52,8 @@ class FakeRuntime:
         self.dpid_map = {switch: f"openflow:{index + 1}" for index, switch in enumerate(topology["switches"])}
         self.injected: tuple[str, str] | None = None
         self.healthy = True
+        self.datapath_ready = True
+        self.force_invalid = False
         self.builds = 0
         self.reset_calls = 0
         self.ports = {}
@@ -76,11 +78,21 @@ class FakeRuntime:
     def get_port_stats(self):
         return {}
 
+    def start_servers(self):
+        self.servers_started = getattr(self, "servers_started", 0) + 1
+
+    def wait_for_datapath(self, timeout_s):
+        total = len(self.topology["demands"])
+        return (total, total) if self.datapath_ready else (0, total)
+
     def start_clients(self, duration_s):
         pass
 
     def stop_clients(self):
         pass
+
+    def telemetry_diagnostics(self):
+        return {"diagnostics": "fake", "listening": False}
 
     def set_baseline_stats(self, stats):
         pass
@@ -95,7 +107,9 @@ class FakeRuntime:
             features[index * 3 + 2] = 0.5 if self.injected else 0.0
         qos = {}
         for demand in self.topology["demands"]:
-            if self.injected:
+            if self.force_invalid:
+                qos[demand["id"]] = DemandQoS(delivered_ratio=0.0, loss=0.0, rtt_s=0.2, valid=False)
+            elif self.injected:
                 qos[demand["id"]] = DemandQoS(delivered_ratio=0.0, loss=0.8, rtt_s=0.2)
             else:
                 qos[demand["id"]] = DemandQoS(delivered_ratio=0.98, loss=0.001, rtt_s=0.02)
@@ -144,6 +158,7 @@ class FakeModel:
 class NullRuntimeConfig:
     session_duration_s = 3600
     topology_discovery_s = 1
+    datapath_timeout_s = 1
     calibration_intervals = 1
     calibration_timeout_s = 5
     refresh_hz = 1.0
