@@ -96,6 +96,33 @@ def test_injected_link_is_red_even_when_odl_still_reports_up(tmp_path):
     assert health["s1-s2"]["health"] == "green"
 
 
+def test_manual_reroute_reports_route_and_down_link_warning(tmp_path):
+    engine, runtime, audit = build_engine(tmp_path)
+    engine.start_session()
+    # D1's initial path p0 is s1->s6->s5; fail that link.
+    engine.failure_injected = True
+    engine.failure_restored = False
+    engine.failure_link = ("s6", "s5")
+
+    noop = engine.manual_reroute(0, 0)
+    assert noop["execution"] == "SKIPPED_NOOP"
+    assert noop["already_active"] is True
+    assert noop["switches"] == ["s1", "s6", "s5"]
+    assert "s6-s5" in noop["warning"]
+
+    reroute = engine.manual_reroute(0, 1)
+    assert reroute["execution"] == "EXECUTED"
+    assert reroute["switches"] == ["s1", "s3", "s5"]
+    assert reroute["warning"] is None
+    assert "s1→s3→s5" in reroute["message"]
+
+    events = audit.filter(event="MANUAL_REROUTE")
+    assert events and "s1→s3→s5" in events[-1]["detail"]
+
+    snapshot = engine.snapshot()
+    assert snapshot["paths"]["d1"][1]["links"] == [["s1", "s3"], ["s3", "s5"]]
+
+
 def test_shutdown_stops_runtime_and_sets_idle(tmp_path):
     engine, runtime, audit = build_engine(tmp_path)
     engine.start_session()

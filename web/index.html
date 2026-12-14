@@ -57,7 +57,10 @@
       <div class="metric"><div class="k">ODL poll</div><div class="v small" id="m-poll">&ndash;</div></div>
     </div>
     <div class="split">
-      <div id="topology" class="topology"></div>
+      <div>
+        <div id="topology" class="topology"></div>
+        <p class="hint">Active paths: <span class="legend d1">D1</span> <span class="legend d2">D2</span> <span class="legend both">shared</span> &middot; <span class="legend down">red = down</span></p>
+      </div>
       <div>
         <h3>Traffic Demands</h3>
         <div id="demands" class="demands"></div>
@@ -88,6 +91,7 @@
       <label class="check"><input type="checkbox" id="manual-force"> force protected</label>
       <button id="btn-manual" class="warn">Reroute</button>
     </div>
+    <p id="manual-result" class="hint">&ndash;</p>
     <div class="row">
       <label>Rollback count <input id="rollback-count" type="number" min="1" max="10" value="1"></label>
       <button id="btn-rollback" class="ghost">Roll back Agent changes</button>

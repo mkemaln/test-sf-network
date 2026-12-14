@@ -92,10 +92,12 @@ function renderDemands(snap) {
     const qos = snap.qos[id] || {};
     const recovered = snap.metrics.recovered[id] ? "recovered" : "in progress";
     const div = document.createElement("div");
-    div.className = "demand";
+    div.className = `demand ${id}`;
     const active = paths.find((p) => p.index === activeIndex);
+    const route = active ? active.switches.join(" \u2192 ") : "\u2013";
     div.innerHTML = `
-      <div class="top"><span>${id.toUpperCase()} &middot; path ${activeIndex}</span><span>${qos.valid === false ? "invalid telemetry" : recovered}</span></div>
+      <div class="top"><span>${id.toUpperCase()} &middot; active p${activeIndex ?? "\u2013"}</span><span>${qos.valid === false ? "invalid telemetry" : recovered}</span></div>
+      <div class="route">${route}</div>
       <div class="qos">
         <span>RTT ${qos.rtt_s ? (qos.rtt_s * 1000).toFixed(1) + " ms" : "\u2013"}</span>
         <span>loss ${fmtPercent(qos.loss)}</span>
@@ -264,6 +266,9 @@ function buildTopology(snap) {
       { selector: 'node[kind="host"]', style: { "background-color": "#7fc4ff", label: "data(label)", color: "#0b1020", "font-size": 10, "text-valign": "center", "text-halign": "center", width: 26, height: 26 } },
       { selector: 'edge[kind="hostlink"]', style: { "line-color": "#2a3b60", width: 1.5, "curve-style": "bezier" } },
       { selector: 'edge[kind="link"]', style: { "line-color": "#35d07f", width: 3, "curve-style": "bezier", label: "data(id)", "font-size": 9, color: "#8ea0c8" } },
+      { selector: 'edge.active-d1', style: { "line-color": "#2f7dff", width: 5 } },
+      { selector: 'edge.active-d2', style: { "line-color": "#ff9f43", width: 5 } },
+      { selector: 'edge.active-both', style: { "line-color": "#c07bff", width: 5 } },
       { selector: 'edge[health="yellow"]', style: { "line-color": "#f2c744" } },
       { selector: 'edge[health="red"]', style: { "line-color": "#ff5d6c", "line-style": "dashed" } },
     ],
@@ -274,9 +279,36 @@ function buildTopology(snap) {
 function updateTopology(snap) {
   buildTopology(snap);
   if (!state.cy) return;
+
+  const edgeByPair = {};
   for (const link of snap.links || []) {
-    const edge = state.cy.getElementById(`${link.a}-${link.b}`);
+    const edgeId = `${link.a}-${link.b}`;
+    edgeByPair[`${link.a}-${link.b}`] = edgeId;
+    edgeByPair[`${link.b}-${link.a}`] = edgeId;
+    const edge = state.cy.getElementById(edgeId);
     if (edge.length) edge.data("health", link.health);
+  }
+
+  state.cy.edges("[kind='link']").removeClass("active-d1 active-d2 active-both");
+  const claims = {};
+  for (const [demandId, paths] of Object.entries(snap.paths || {})) {
+    const activeIndex = snap.active_paths[demandId];
+    const active = (paths || []).find((path) => path.index === activeIndex);
+    if (!active) continue;
+    const links = active.links && active.links.length
+      ? active.links
+      : active.switches.slice(0, -1).map((sw, index) => [sw, active.switches[index + 1]]);
+    for (const [a, b] of links) {
+      const edgeId = edgeByPair[`${a}-${b}`];
+      if (!edgeId) continue;
+      (claims[edgeId] = claims[edgeId] || new Set()).add(demandId.toUpperCase());
+    }
+  }
+  for (const [edgeId, demands] of Object.entries(claims)) {
+    const edge = state.cy.getElementById(edgeId);
+    if (!edge.length) continue;
+    const cls = demands.size >= 2 ? "active-both" : (demands.has("D1") ? "active-d1" : "active-d2");
+    edge.addClass(cls);
   }
 }
 
@@ -333,11 +365,30 @@ function bind() {
   };
   $("btn-random").onclick = () => guard(() => post("/api/failures/inject", {}));
   $("btn-restore").onclick = () => guard(() => post("/api/failures/restore"));
-  $("btn-manual").onclick = () => guard(() => post("/api/manual/reroute", {
-    demand_index: Number($("manual-demand").value || 0),
-    path_index: Number($("manual-path").value || 0),
-    force: $("manual-force").checked,
-  }));
+  $("btn-manual").onclick = async () => {
+    const button = $("btn-manual");
+    const resultLine = $("manual-result");
+    button.disabled = true;
+    try {
+      const result = await post("/api/manual/reroute", {
+        demand_index: Number($("manual-demand").value || 0),
+        path_index: Number($("manual-path").value || 0),
+        force: $("manual-force").checked,
+      });
+      let text = result.message || `manual reroute: ${result.execution}`;
+      if (result.warning) text += ` \u00b7 WARNING: ${result.warning}`;
+      resultLine.textContent = text;
+      resultLine.className = `hint ${result.warning || result.execution !== "EXECUTED" ? "warn-text" : "ok-text"}`;
+      flash(text, result.execution === "EXECUTED" && !result.warning ? "ok" : "error");
+      await refresh();
+    } catch (error) {
+      resultLine.textContent = error.message;
+      resultLine.className = "hint warn-text";
+      flash(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  };
   $("btn-rollback").onclick = () => guard(() => post("/api/rollback", { count: Number($("rollback-count").value || 1) }));
   $("btn-approve").onclick = () => guard(() => post("/api/agent/approve"));
   $("btn-reject").onclick = () => guard(() => post("/api/agent/reject"));

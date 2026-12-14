@@ -696,16 +696,45 @@ class SessionEngine:
         protected, reason = self.guardrails.path_touches_protected(path)
         if protected and not force:
             raise SessionError(f"{reason}; pass force=true to override")
+        warning = self._path_warning(demand_index, path)
+        already_active = path == self.active_paths[demand_index]
         self._cancel_proposal("manual reroute")
         execution, changed = self._execute_path_change(demand_index, path_index, automated=False, actor="admin")
-        if execution == EXECUTED:
-            self._log(
-                "MANUAL_REROUTE",
-                action={"demand": demand["id"], "path": path_index},
-                guardrail="MANUAL_OVERRIDE",
-                execution=EXECUTED,
-            )
-        return {"execution": execution, "changed": changed}
+        message = f"{demand['id']} path {path_index} ({'→'.join(path.switches)}): {execution}"
+        if already_active and execution != FAILED:
+            message += " (already active)"
+        self._log(
+            "MANUAL_REROUTE",
+            action={"demand": demand["id"], "path": path_index},
+            guardrail="MANUAL_OVERRIDE",
+            execution=execution,
+            detail=message + (f"; WARNING: {warning}" if warning else ""),
+        )
+        return {
+            "execution": execution,
+            "changed": changed,
+            "demand": demand["id"],
+            "path": path_index,
+            "switches": list(path.switches),
+            "links": [list(link) for link in path.links],
+            "already_active": already_active,
+            "warning": warning,
+            "message": message,
+        }
+
+    def _path_warning(self, demand_index: int, path: CandidatePath) -> str | None:
+        """Warn when a chosen path traverses the currently injected failed link."""
+
+        if not self.failure_injected or self.failure_restored or self.failure_link is None:
+            return None
+        failed = frozenset(self.failure_link)
+        for a, b in path.links:
+            if frozenset((a, b)) == failed:
+                return (
+                    f"path uses {a}-{b}, which is currently down; traffic will not be delivered "
+                    f"until a path avoiding it is selected"
+                )
+        return None
 
     def rollback_last(self, count: int = 1) -> list[dict]:
         if self.state == UNSAFE or self.guardrails.unsafe:
@@ -980,7 +1009,13 @@ class SessionEngine:
             },
             "paths": {
                 demand["id"]: [
-                    {"index": path.index, "switches": list(path.switches), "hops": path.hops, "delay_ms": path.delay_ms}
+                    {
+                        "index": path.index,
+                        "switches": list(path.switches),
+                        "links": [list(link) for link in path.links],
+                        "hops": path.hops,
+                        "delay_ms": path.delay_ms,
+                    }
                     for path in self.candidates[index]
                 ]
                 for index, demand in enumerate(self.demands)
