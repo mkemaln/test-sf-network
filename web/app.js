@@ -146,7 +146,7 @@ function renderFailure(snap) {
   const fail = snap.failure;
   const el = $("failure-state");
   if (fail.injected) {
-    el.textContent = `link ${fail.link.join("-")} down at ${Number(fail.onset_s).toFixed(1)}s \u00b7 ${fail.disrupting ? "disrupting active path" : "non-disrupting"}${fail.restored ? " (restored)" : ""}`;
+    el.textContent = `link ${fail.link.join("-")} down at ${Number(fail.onset_s).toFixed(1)}s \u00b7 ${fail.disrupting ? "disrupting active path" : "NON-DISRUPTING: no Traffic Demand uses this link, so no reroute is expected"}${fail.restored ? " (restored)" : ""}`;
   } else {
     el.textContent = "no active failure";
   }

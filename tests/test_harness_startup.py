@@ -77,6 +77,25 @@ def test_build_failure_is_logged_with_diagnostics(tmp_path):
     assert runtime.stops >= 1
 
 
+def test_injected_link_is_red_even_when_odl_still_reports_up(tmp_path):
+    engine, runtime, audit = build_engine(tmp_path)
+    engine.start_session()
+    # FakeRuntime keeps reporting every link as up; the harness still knows it
+    # brought the link down, so the display must be red immediately.
+    link = ("s1", "s2")
+    engine.failure_injected = True
+    engine.failure_restored = False
+    engine.failure_link = link
+    health = {item["id"]: item for item in engine.link_health()}
+    assert health["s1-s2"]["health"] == "red"
+    assert health["s1-s2"]["up"] == 0
+    assert health["s1-s6"]["health"] == "green"
+
+    engine.failure_restored = True
+    health = {item["id"]: item for item in engine.link_health()}
+    assert health["s1-s2"]["health"] == "green"
+
+
 def test_shutdown_stops_runtime_and_sets_idle(tmp_path):
     engine, runtime, audit = build_engine(tmp_path)
     engine.start_session()

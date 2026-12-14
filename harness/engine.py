@@ -899,7 +899,18 @@ class SessionEngine:
         result = []
         for index, link in enumerate(self.topology["links"]):
             up, util, loss = self.last_link_features[index * 3:index * 3 + 3]
-            if not int(up) or float(loss) >= 1.0:
+            pair = frozenset((link["a"], link["b"]))
+            injected_active = (
+                self.failure_link is not None
+                and not self.failure_restored
+                and pair == frozenset(self.failure_link)
+            )
+            # ODL discovers links over LLDP and can take tens of seconds (or
+            # longer across a suspended VM) to age out a down link. The harness
+            # already knows the link is down because it issued configLinkStatus,
+            # so show it red immediately rather than waiting for ODL.
+            effective_up = 0 if injected_active else int(up)
+            if injected_active or not int(up) or float(loss) >= 1.0:
                 color = LINK_COLOR_DOWN
             elif float(util) > 0.8 or self._demand_degraded_on_link(link):
                 color = LINK_COLOR_DEGRADED
@@ -910,7 +921,7 @@ class SessionEngine:
                     "id": f"{link['a']}-{link['b']}",
                     "a": link["a"],
                     "b": link["b"],
-                    "up": int(up),
+                    "up": effective_up,
                     "util": round(float(util), 4),
                     "loss": round(float(loss), 4),
                     "health": color,
